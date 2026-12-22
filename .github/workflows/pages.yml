@@ -3,16 +3,17 @@ name: Build and deploy to GitHub Pages
 on:
   push:
     branches: [master]
+  pull_request:
+    branches: [master]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
+  pages: read
 
-# Let a running deploy finish; queue at most one more.
+# Let a running deploy finish; queue at most one more. PRs get their own group, so they can't cancel a queued deploy.
 concurrency:
-  group: pages
+  group: ${{ github.event_name == 'pull_request' && github.ref || 'pages' }}
   cancel-in-progress: false
 
 jobs:
@@ -47,10 +48,44 @@ jobs:
 
   deploy:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+
+  # Merges Dependabot's patch and minor gem updates once the build has passed.
+  # Workflow-file updates can't be merged with GITHUB_TOKEN, so actions stay manual.
+  automerge:
+    needs: build
+    # user.login is who opened the PR, actor is who caused this run: a commit pushed by hand is not auto-merged.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@v3
+
+      - if: >-
+          steps.meta.outputs.package-ecosystem == 'bundler' &&
+          contains(fromJSON('["version-update:semver-patch", "version-update:semver-minor"]'), steps.meta.outputs.update-type)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+          # A merge by GITHUB_TOKEN triggers no push run, so start the deploy here.
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref master
